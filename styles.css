@@ -365,6 +365,50 @@ video {
   background: #000;
 }
 
+.yt-container {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  z-index: 5;
+}
+.yt-container iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.screen-badge {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(8, 9, 13, 0.82);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #a7f3d0;
+  z-index: 17;
+  pointer-events: none;
+}
+
+.url-hint {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
 /* Dropzone */
 .dropzone {
   position: absolute;
