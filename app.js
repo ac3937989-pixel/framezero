@@ -44,6 +44,18 @@
     voiceActive: false,
     localStream: null,
     voiceCalls: new Map(),
+    // Website streaming modes: 'none' | 'file' | 'url' | 'youtube' | 'screen'
+    activeSource: 'none',
+    activeMediaUrl: null,
+    activeYoutubeId: null,
+    ytPlayer: null,
+    ytReady: false,
+    ytApiPromise: null,
+    // Screen / tab share
+    screenSharing: false,
+    screenStream: null,
+    screenCalls: new Map(),
+    viewingRemoteScreen: false,
   };
 
   // DOM helpers
@@ -66,11 +78,16 @@
     lobbyStatus: $('lobbyStatus'),
     videoShell: $('videoShell'),
     video: $('videoPlayer'),
+    youtubeContainer: $('youtubeContainer'),
+    screenBadge: $('screenBadge'),
+    screenBadgeText: $('screenBadgeText'),
     dropzone: $('dropzone'),
+    dropShareScreenBtn: $('dropShareScreenBtn'),
     videoFileInput: $('videoFileInput'),
     subtitleFileInput: $('subtitleFileInput'),
     urlForm: $('urlForm'),
     videoUrlInput: $('videoUrlInput'),
+    urlHint: $('urlHint'),
     reactionsLayer: $('reactionsLayer'),
     syncToast: $('syncToast'),
     syncToastText: $('syncToastText'),
@@ -90,6 +107,9 @@
     loadedFileName: $('loadedFileName'),
     loadedFileHash: $('loadedFileHash'),
     controlModePill: $('controlModePill'),
+    shareScreenBtn: $('shareScreenBtn'),
+    screenDot: $('screenDot'),
+    screenLabel: $('screenLabel'),
     voiceBtn: $('voiceBtn'),
     voiceDot: $('voiceDot'),
     voiceLabel: $('voiceLabel'),
@@ -225,6 +245,272 @@
     return `WEBVTT\n\n${vttBody}\n`;
   }
 
+  // Website URL & YouTube helpers
+  function extractYouTubeId(url) {
+    try {
+      const u = new URL(url);
+      if (u.hostname.includes('youtu.be')) {
+        const id = u.pathname.replace('/', '').split('/')[0];
+        return id && id.length >= 6 ? id : null;
+      }
+      if (u.hostname.includes('youtube.com')) {
+        if (u.searchParams.get('v')) return u.searchParams.get('v');
+        const parts = u.pathname.split('/').filter(Boolean);
+        const idx = parts.findIndex((p) => p === 'embed' || p === 'shorts' || p === 'live');
+        if (idx !== -1 && parts[idx + 1]) return parts[idx + 1];
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function isDirectMediaUrl(url) {
+    try {
+      const u = new URL(url);
+      return /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(u.pathname + u.search);
+    } catch {
+      return false;
+    }
+  }
+
+  function loadYouTubeApi() {
+    if (window.YT && window.YT.Player) return Promise.resolve();
+    if (state.ytApiPromise) return state.ytApiPromise;
+    state.ytApiPromise = new Promise((resolve, reject) => {
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        if (typeof prev === 'function') prev();
+        resolve();
+      };
+      const tag = document.createElement('script');
+      tag.src = 'https://www.youtube.com/iframe_api';
+      tag.onerror = () => reject(new Error('Failed to load YouTube IFrame API'));
+      document.head.appendChild(tag);
+    });
+    return state.ytApiPromise;
+  }
+
+  function getPlayerCurrentTime() {
+    if (state.activeSource === 'youtube' && state.ytReady && state.ytPlayer?.getCurrentTime) {
+      return state.ytPlayer.getCurrentTime() || 0;
+    }
+    return el.video.currentTime || 0;
+  }
+
+  function getPlayerDuration() {
+    if (state.activeSource === 'youtube' && state.ytReady && state.ytPlayer?.getDuration) {
+      return state.ytPlayer.getDuration() || 0;
+    }
+    return el.video.duration || 0;
+  }
+
+  function isPlayerPaused() {
+    if (state.activeSource === 'youtube' && state.ytReady && state.ytPlayer?.getPlayerState) {
+      return state.ytPlayer.getPlayerState() !== 1;
+    }
+    return el.video.paused || el.video.ended;
+  }
+
+  function hasActiveMedia() {
+    return (
+      (state.activeSource === 'youtube' && state.ytReady) ||
+      Boolean(el.video.src) ||
+      Boolean(el.video.srcObject)
+    );
+  }
+
+  function clearNonScreenSources() {
+    if (state.ytPlayer) {
+      try { state.ytPlayer.destroy(); } catch {}
+      state.ytPlayer = null;
+      state.ytReady = false;
+    }
+    el.youtubeContainer.innerHTML = '';
+    el.youtubeContainer.hidden = true;
+    el.video.hidden = false;
+    el.urlHint.hidden = true;
+  }
+
+  async function loadYouTubeVideo(videoId, broadcast = true) {
+    if (!videoId) return;
+    if (state.screenSharing) stopScreenShare();
+    clearNonScreenSources();
+    el.video.pause();
+    el.video.removeAttribute('src');
+    el.video.srcObject = null;
+    el.video.hidden = true;
+    el.youtubeContainer.hidden = false;
+    el.screenBadge.hidden = true;
+    el.dropzone.hidden = true;
+
+    state.activeSource = 'youtube';
+    state.activeYoutubeId = videoId;
+    state.activeMediaUrl = null;
+    state.localFileMeta = { name: `YouTube (${videoId})`, size: 0, hash: `yt:${videoId}` };
+    el.loadedFileName.textContent = `YouTube · ${videoId}`;
+    el.loadedFileHash.textContent = 'Synced YouTube';
+
+    if (broadcast) {
+      if (state.isHost) {
+        broadcastFromHost({ type: 'source', source: 'youtube', videoId });
+        broadcastPeersList();
+      } else {
+        sendToHost({ type: 'source-request', source: 'youtube', videoId });
+      }
+    }
+
+    try {
+      await loadYouTubeApi();
+    } catch {
+      showToast('Could not load YouTube player API');
+      return;
+    }
+
+    const holder = document.createElement('div');
+    holder.id = 'ytPlayerEl';
+    el.youtubeContainer.innerHTML = '';
+    el.youtubeContainer.appendChild(holder);
+
+    state.ytPlayer = new window.YT.Player('ytPlayerEl', {
+      videoId,
+      playerVars: {
+        playsinline: 1,
+        rel: 0,
+        modestbranding: 1,
+        origin: window.location.origin,
+      },
+      events: {
+        onReady: () => {
+          state.ytReady = true;
+          if (!state.isHost && state.playback) {
+            applyPlaybackState(state.playback);
+          }
+          showToast('YouTube video synced!');
+        },
+        onStateChange: (ev) => {
+          updatePlayButton();
+          // Mirror host native YouTube play/pause clicks to room
+          if (state.isHost && !ev.target._ignoreSync) {
+            if (ev.data === window.YT.PlayerState.PLAYING) {
+              hostCommitPlayback(true, ev.target.getCurrentTime());
+            } else if (ev.data === window.YT.PlayerState.PAUSED) {
+              hostCommitPlayback(false, ev.target.getCurrentTime());
+            }
+          }
+        },
+      },
+    });
+  }
+
+  // Screen / Tab share (stream ANY website live with audio over WebRTC)
+  function updateScreenShareUI() {
+    if (state.screenSharing) {
+      el.screenDot.className = 'dot dot-live';
+      el.screenLabel.textContent = 'Stop Sharing';
+      el.screenBadge.hidden = false;
+      el.screenBadgeText.textContent = 'SHARING TAB LIVE';
+    } else if (state.viewingRemoteScreen) {
+      el.screenDot.className = 'dot dot-live';
+      el.screenLabel.textContent = 'Share Tab';
+      el.screenBadge.hidden = false;
+      el.screenBadgeText.textContent = 'LIVE TAB STREAM';
+    } else {
+      el.screenDot.className = 'dot';
+      el.screenLabel.textContent = 'Share Tab';
+      el.screenBadge.hidden = true;
+    }
+  }
+
+  function callPeerWithScreen(peerId) {
+    if (!state.screenStream || !state.peer || peerId === state.myId) return;
+    const existing = state.screenCalls.get(peerId);
+    if (existing) {
+      try { existing.close(); } catch {}
+    }
+    const call = state.peer.call(peerId, state.screenStream, { metadata: { kind: 'screen' } });
+    if (call) {
+      state.screenCalls.set(peerId, call);
+      call.on('close', () => state.screenCalls.delete(peerId));
+    }
+  }
+
+  async function startScreenShare() {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showToast('Tab sharing not supported in this browser');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 60, max: 60 } },
+        audio: true,
+      });
+      clearNonScreenSources();
+      state.screenStream = stream;
+      state.screenSharing = true;
+      state.viewingRemoteScreen = false;
+      state.activeSource = 'screen';
+
+      el.video.src = '';
+      el.video.srcObject = stream;
+      el.video.muted = true; // Avoid local echo
+      el.video.hidden = false;
+      el.dropzone.hidden = true;
+      el.loadedFileName.textContent = 'Live Browser Tab / Screen Share';
+      el.loadedFileHash.textContent = 'WebRTC Live';
+      el.video.play().catch(() => {});
+      updateScreenShareUI();
+
+      // Send stream to all connected peers
+      if (state.isHost) {
+        state.guestConns.forEach((_, peerId) => callPeerWithScreen(peerId));
+      } else if (state.hostConn) {
+        callPeerWithScreen(state.hostConn.peer);
+      }
+
+      const [videoTrack] = stream.getVideoTracks();
+      if (videoTrack) {
+        videoTrack.addEventListener('ended', stopScreenShare);
+      }
+      showToast('Streaming tab live! (Make sure "Share tab audio" was checked)', 3200);
+    } catch (err) {
+      if (err?.name !== 'NotAllowedError') {
+        console.error('Screen share error:', err);
+        showToast('Could not start tab share');
+      }
+    }
+  }
+
+  function stopScreenShare() {
+    if (state.screenStream) {
+      state.screenStream.getTracks().forEach((t) => t.stop());
+      state.screenStream = null;
+    }
+    state.screenCalls.forEach((c) => {
+      try { c.close(); } catch {}
+    });
+    state.screenCalls.clear();
+    state.screenSharing = false;
+    el.video.srcObject = null;
+    el.video.muted = false;
+    if (state.activeSource === 'screen') {
+      state.activeSource = 'none';
+      el.dropzone.hidden = false;
+      el.loadedFileName.textContent = 'No video loaded';
+      el.loadedFileHash.textContent = '';
+    }
+    updateScreenShareUI();
+    showToast('Tab share stopped');
+  }
+
+  function toggleScreenShare() {
+    if (state.screenSharing) {
+      stopScreenShare();
+    } else {
+      startScreenShare();
+    }
+  }
+
   // UI updates
   function enterTheater() {
     el.lobbyView.hidden = true;
@@ -288,7 +574,7 @@
   }
 
   function updatePlayButton() {
-    const isPlaying = !el.video.paused && !el.video.ended;
+    const isPlaying = !isPlayerPaused();
     el.playIcon.hidden = isPlaying;
     el.pauseIcon.hidden = !isPlaying;
   }
@@ -353,6 +639,47 @@
   function applyPlaybackState(nextState) {
     state.playback = nextState;
     clearTimeout(state.scheduledTimer);
+
+    if (state.activeSource === 'screen') return;
+
+    // Synced YouTube playback
+    if (state.activeSource === 'youtube') {
+      if (!state.ytReady || !state.ytPlayer) return;
+      const nowHost = syncEngine.hostNow(state.isHost);
+      const delayMs = nextState.atHostTime - nowHost;
+      state.ytPlayer._ignoreSync = true;
+      if (!nextState.playing) {
+        state.ytPlayer.pauseVideo();
+        if (Math.abs((state.ytPlayer.getCurrentTime() || 0) - nextState.mediaTime) > 0.25) {
+          state.ytPlayer.seekTo(nextState.mediaTime, true);
+        }
+        setTimeout(() => { if (state.ytPlayer) state.ytPlayer._ignoreSync = false; }, 250);
+        updatePlayButton();
+        return;
+      }
+      if (delayMs > 40) {
+        state.ytPlayer.pauseVideo();
+        state.ytPlayer.seekTo(nextState.mediaTime, true);
+        showToast(`Starting in ${Math.round(delayMs)} ms...`, Math.max(600, delayMs));
+        state.scheduledTimer = setTimeout(() => {
+          if (!state.ytPlayer) return;
+          state.ytPlayer._ignoreSync = true;
+          state.ytPlayer.seekTo(nextState.mediaTime, true);
+          state.ytPlayer.playVideo();
+          setTimeout(() => { if (state.ytPlayer) state.ytPlayer._ignoreSync = false; }, 350);
+          updatePlayButton();
+        }, delayMs);
+      } else {
+        const target = syncEngine.computeTargetTime(nextState, state.isHost);
+        if (Math.abs((state.ytPlayer.getCurrentTime() || 0) - target) > 0.5) {
+          state.ytPlayer.seekTo(target, true);
+        }
+        state.ytPlayer.playVideo();
+        setTimeout(() => { if (state.ytPlayer) state.ytPlayer._ignoreSync = false; }, 350);
+        updatePlayButton();
+      }
+      return;
+    }
 
     if (!el.video.src) return;
 
@@ -429,11 +756,35 @@
       state.pingTimer = setInterval(sendPing, 2500);
     }
     state.driftTimer = setInterval(() => {
-      if (!state.isHost && el.video.src && state.playback) {
+      if (state.activeSource === 'screen') {
+        syncEngine.driftMode = 'Live Stream';
+        syncEngine.lastDriftMs = 0;
+      } else if (!state.isHost && state.activeSource === 'youtube' && state.ytReady && state.playback) {
+        const target = syncEngine.computeTargetTime(state.playback, false);
+        const cur = state.ytPlayer.getCurrentTime() || 0;
+        const driftMs = (cur - target) * 1000;
+        syncEngine.lastDriftMs = driftMs;
+        if (state.playback.playing && Math.abs(driftMs) > 750) {
+          state.ytPlayer._ignoreSync = true;
+          state.ytPlayer.seekTo(target, true);
+          setTimeout(() => { if (state.ytPlayer) state.ytPlayer._ignoreSync = false; }, 300);
+          syncEngine.driftMode = 'Resynced YT';
+        } else {
+          syncEngine.driftMode = state.playback.playing ? 'Locked (YT)' : 'Paused';
+        }
+      } else if (!state.isHost && el.video.src && state.playback) {
         syncEngine.applyDriftCorrection(el.video, state.playback, false);
       } else if (state.isHost) {
-        syncEngine.driftMode = el.video.paused ? 'Paused' : 'Host Clock';
+        syncEngine.driftMode = isPlayerPaused() ? 'Paused' : 'Host Clock';
         syncEngine.lastDriftMs = 0;
+      }
+      if (state.activeSource === 'youtube' && state.ytReady) {
+        const cur = getPlayerCurrentTime();
+        const dur = getPlayerDuration();
+        el.timeDisplay.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+        if (!isSeeking && dur > 0) {
+          el.seekBar.value = String(Math.round((cur / dur) * 1000));
+        }
       }
       updateTelemetryUI();
     }, 600);
@@ -464,7 +815,14 @@
             state: state.playback,
             settings: state.settings,
             hostFileMeta: state.hostFileMeta,
+            activeSource: state.activeSource,
+            youtubeId: state.activeYoutubeId,
+            mediaUrl: state.activeMediaUrl,
           });
+        }
+        // If host is currently sharing a tab/screen, send stream to late joiner
+        if (state.screenSharing && state.screenStream) {
+          setTimeout(() => callPeerWithScreen(fromId), 600);
         }
         broadcastPeersList();
         appendChat('', `${msg.name || 'Viewer'} joined the room`, true);
@@ -516,6 +874,16 @@
         broadcastFromHost({ type: 'reaction', emoji }, fromId);
         break;
       }
+      case 'source-request': {
+        if (!state.settings.hostOnly) {
+          if (msg.source === 'youtube' && msg.videoId) {
+            loadYouTubeVideo(msg.videoId, true);
+          } else if (msg.source === 'url' && msg.url) {
+            loadDirectUrl(msg.url, true);
+          }
+        }
+        break;
+      }
       case 'resync-request': {
         const conn = state.guestConns.get(fromId);
         if (conn && conn.open) {
@@ -545,9 +913,22 @@
         state.settings = msg.settings || state.settings;
         state.hostFileMeta = msg.hostFileMeta || null;
         updateControlModeUI();
+        if (msg.activeSource === 'youtube' && msg.youtubeId) {
+          loadYouTubeVideo(msg.youtubeId, false);
+        } else if (msg.activeSource === 'url' && msg.mediaUrl) {
+          loadDirectUrl(msg.mediaUrl, false);
+        }
         applyPlaybackState(msg.state);
         checkFileMismatch();
         startTimers();
+        break;
+      }
+      case 'source': {
+        if (msg.source === 'youtube' && msg.videoId) {
+          loadYouTubeVideo(msg.videoId, false);
+        } else if (msg.source === 'url' && msg.url) {
+          loadDirectUrl(msg.url, false);
+        }
         break;
       }
       case 'pong': {
@@ -596,8 +977,41 @@
   }
 
   // Create or join room
-  function initVoiceCallHandler(peer) {
+  function initIncomingCallHandler(peer) {
     peer.on('call', (call) => {
+      const kind = call.metadata?.kind || 'voice';
+      if (kind === 'screen') {
+        call.answer();
+        call.on('stream', (remoteStream) => {
+          clearNonScreenSources();
+          state.viewingRemoteScreen = true;
+          state.activeSource = 'screen';
+          el.video.src = '';
+          el.video.srcObject = remoteStream;
+          el.video.muted = false;
+          el.video.hidden = false;
+          el.dropzone.hidden = true;
+          el.loadedFileName.textContent = 'Live Tab Stream from room';
+          el.loadedFileHash.textContent = 'WebRTC Live';
+          el.video.play().catch(() => {
+            showToast('Click video to unmute/play live stream', 3000);
+          });
+          updateScreenShareUI();
+        });
+        call.on('close', () => {
+          if (state.viewingRemoteScreen) {
+            state.viewingRemoteScreen = false;
+            el.video.srcObject = null;
+            if (state.activeSource === 'screen') {
+              state.activeSource = 'none';
+              el.dropzone.hidden = false;
+            }
+            updateScreenShareUI();
+          }
+        });
+        return;
+      }
+
       if (state.localStream) {
         call.answer(state.localStream);
       } else {
@@ -672,7 +1086,7 @@
       });
     });
 
-    initVoiceCallHandler(peer);
+    initIncomingCallHandler(peer);
 
     peer.on('error', (err) => {
       console.error('Peer error:', err);
@@ -730,7 +1144,7 @@
       });
     });
 
-    initVoiceCallHandler(peer);
+    initIncomingCallHandler(peer);
 
     peer.on('error', (err) => {
       console.error('Peer error:', err);
@@ -744,6 +1158,10 @@
 
   function leaveRoom() {
     stopTimers();
+    if (state.screenSharing) stopScreenShare();
+    clearNonScreenSources();
+    state.activeSource = 'none';
+    state.viewingRemoteScreen = false;
     if (state.localStream) {
       state.localStream.getTracks().forEach((t) => t.stop());
       state.localStream = null;
@@ -772,10 +1190,16 @@
   // Video loading
   async function loadLocalVideoFile(file) {
     if (!file) return;
+    if (state.screenSharing) stopScreenShare();
+    clearNonScreenSources();
     if (state.localObjectUrl) URL.revokeObjectURL(state.localObjectUrl);
     state.localObjectUrl = URL.createObjectURL(file);
+    el.video.srcObject = null;
     el.video.src = state.localObjectUrl;
     el.dropzone.hidden = true;
+    state.activeSource = 'file';
+    state.activeMediaUrl = null;
+    state.activeYoutubeId = null;
     el.loadedFileName.textContent = file.name;
     el.loadedFileHash.textContent = 'Hashing...';
 
@@ -805,20 +1229,47 @@
     showToast('Loaded losslessly (0 upload)');
   }
 
-  function loadVideoUrl(url) {
+  function loadDirectUrl(url, broadcast = true) {
     if (!url) return;
+    if (state.screenSharing) stopScreenShare();
+    clearNonScreenSources();
+    el.video.srcObject = null;
     el.video.src = url;
     el.dropzone.hidden = true;
+    state.activeSource = 'url';
+    state.activeMediaUrl = url;
+    state.activeYoutubeId = null;
     el.loadedFileName.textContent = url.split('/').pop() || url;
     el.loadedFileHash.textContent = 'Direct URL';
     state.localFileMeta = { name: el.loadedFileName.textContent, size: 0, hash: 'url' };
-    if (state.isHost) {
-      state.hostFileMeta = state.localFileMeta;
-      broadcastFromHost({ type: 'host-file-meta', fileMeta: state.hostFileMeta });
-      broadcastPeersList();
-    } else {
-      sendToHost({ type: 'file-meta', fileMeta: state.localFileMeta });
+    if (broadcast) {
+      if (state.isHost) {
+        state.hostFileMeta = state.localFileMeta;
+        broadcastFromHost({ type: 'source', source: 'url', url });
+        broadcastFromHost({ type: 'host-file-meta', fileMeta: state.hostFileMeta });
+        broadcastPeersList();
+      } else {
+        sendToHost({ type: 'source-request', source: 'url', url });
+      }
     }
+  }
+
+  function loadVideoUrl(url) {
+    if (!url) return;
+    el.urlHint.hidden = true;
+    const ytId = extractYouTubeId(url);
+    if (ytId) {
+      loadYouTubeVideo(ytId, true);
+      return;
+    }
+    if (isDirectMediaUrl(url)) {
+      loadDirectUrl(url, true);
+      return;
+    }
+    // Generic website URL: explain cleanly and offer 1-click Tab Share
+    el.urlHint.innerHTML = 'Regular websites cannot be loaded inside a video tag directly. Open that website in another browser tab and click <strong>Share Tab / Screen</strong> above (check <strong>"Share tab audio"</strong>) to stream it live to everyone!';
+    el.urlHint.hidden = false;
+    showToast('Use "Share Tab / Screen" for websites', 3000);
   }
 
   async function loadSubtitleFile(file) {
@@ -870,11 +1321,11 @@
       // Call connected peers
       if (state.isHost) {
         state.guestConns.forEach((_, peerId) => {
-          const call = state.peer.call(peerId, stream);
+          const call = state.peer.call(peerId, stream, { metadata: { kind: 'voice' } });
           if (call) attachRemoteAudio(call);
         });
       } else if (state.hostConn) {
-        const call = state.peer.call(state.hostConn.peer, stream);
+        const call = state.peer.call(state.hostConn.peer, stream, { metadata: { kind: 'voice' } });
         if (call) attachRemoteAudio(call);
       }
       showToast('Voice chat active');
@@ -964,35 +1415,35 @@
 
   // Playback controls
   el.playPauseBtn.addEventListener('click', () => {
-    if (!el.video.src) return;
-    const willPlay = el.video.paused || el.video.ended;
-    requestPlaybackChange(willPlay, el.video.currentTime);
+    if (!hasActiveMedia() || state.activeSource === 'screen') return;
+    requestPlaybackChange(isPlayerPaused(), getPlayerCurrentTime());
   });
 
   el.video.addEventListener('click', () => {
-    if (!el.video.src) return;
+    if (!el.video.src || state.activeSource === 'screen') return;
     const willPlay = el.video.paused || el.video.ended;
     requestPlaybackChange(willPlay, el.video.currentTime);
   });
 
   el.back10Btn.addEventListener('click', () => {
-    if (!el.video.src) return;
-    requestPlaybackChange(!el.video.paused, Math.max(0, el.video.currentTime - 10));
+    if (!hasActiveMedia() || state.activeSource === 'screen') return;
+    requestPlaybackChange(!isPlayerPaused(), Math.max(0, getPlayerCurrentTime() - 10));
   });
 
   el.fwd10Btn.addEventListener('click', () => {
-    if (!el.video.src) return;
-    const dur = el.video.duration || el.video.currentTime + 10;
-    requestPlaybackChange(!el.video.paused, Math.min(dur, el.video.currentTime + 10));
+    if (!hasActiveMedia() || state.activeSource === 'screen') return;
+    const dur = getPlayerDuration() || getPlayerCurrentTime() + 10;
+    requestPlaybackChange(!isPlayerPaused(), Math.min(dur, getPlayerCurrentTime() + 10));
   });
 
   let isSeeking = false;
   el.seekBar.addEventListener('input', () => { isSeeking = true; });
   el.seekBar.addEventListener('change', () => {
     isSeeking = false;
-    if (!el.video.src || !el.video.duration) return;
-    const targetTime = (el.seekBar.value / 1000) * el.video.duration;
-    requestPlaybackChange(!el.video.paused, targetTime);
+    const dur = getPlayerDuration();
+    if (!hasActiveMedia() || !dur || state.activeSource === 'screen') return;
+    const targetTime = (el.seekBar.value / 1000) * dur;
+    requestPlaybackChange(!isPlayerPaused(), targetTime);
   });
 
   el.video.addEventListener('timeupdate', () => {
@@ -1074,6 +1525,8 @@
 
   el.calibrateBtn.addEventListener('click', runCalibrationBurst);
   el.voiceBtn.addEventListener('click', toggleVoice);
+  el.shareScreenBtn.addEventListener('click', toggleScreenShare);
+  el.dropShareScreenBtn.addEventListener('click', startScreenShare);
 
   // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
