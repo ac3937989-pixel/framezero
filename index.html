@@ -91,7 +91,12 @@
     <section class="stage">
       <!-- Video Container -->
       <div class="video-shell" id="videoShell">
-        <video id="videoPlayer" playsinline preload="auto" crossorigin="anonymous"></video>
+        <video id="videoPlayer" playsinline preload="auto"></video>
+        <div id="youtubeContainer" class="yt-container" hidden></div>
+        <div id="screenBadge" class="screen-badge" hidden>
+          <span class="dot dot-live"></span>
+          <span id="screenBadgeText">LIVE TAB SHARE</span>
+        </div>
 
         <!-- Empty Dropzone -->
         <div class="dropzone" id="dropzone">
@@ -103,18 +108,20 @@
                 <line x1="12" y1="3" x2="12" y2="15"/>
               </svg>
             </div>
-            <h2>Load your video file</h2>
-            <p>Drop an MP4, WebM, or MOV file here. It never leaves your device — <strong>100% lossless quality</strong> with zero upload.</p>
+            <h2>Load a video or stream any website</h2>
+            <p>Drop a local file for <strong>100% lossless quality</strong>, paste a <strong>YouTube</strong> or direct video link, or <strong>share any browser tab</strong> (Netflix, anime, sports, etc.) live with audio.</p>
             <div class="drop-buttons">
-              <label class="btn btn-primary" for="videoFileInput">Choose Local File</label>
+              <button type="button" class="btn btn-primary" id="dropShareScreenBtn">Share Tab / Screen</button>
+              <label class="btn btn-secondary" for="videoFileInput">Choose Local File</label>
               <input type="file" id="videoFileInput" accept="video/*,.mkv,.mp4,.webm,.mov" hidden />
-              <label class="btn btn-secondary" for="subtitleFileInput">Add Subtitles (.srt/.vtt)</label>
+              <label class="btn btn-ghost" for="subtitleFileInput">Subtitles (.srt/.vtt)</label>
               <input type="file" id="subtitleFileInput" accept=".srt,.vtt" hidden />
             </div>
             <form class="url-loader" id="urlForm">
-              <input type="url" id="videoUrlInput" placeholder="Or paste a direct .mp4 / .webm URL..." />
-              <button type="submit" class="btn btn-ghost">Load URL</button>
+              <input type="url" id="videoUrlInput" placeholder="Paste YouTube link or direct .mp4 / .webm URL..." />
+              <button type="submit" class="btn btn-ghost">Load</button>
             </form>
+            <div class="url-hint" id="urlHint" hidden></div>
           </div>
         </div>
 
@@ -177,6 +184,10 @@
         </div>
         <div class="media-actions">
           <span class="status-pill" id="controlModePill">Everyone controls</span>
+          <button class="btn btn-ghost btn-sm" id="shareScreenBtn" title="Share a browser tab or screen live with audio">
+            <span class="dot" id="screenDot"></span>
+            <span id="screenLabel">Share Tab</span>
+          </button>
           <button class="btn btn-ghost btn-sm" id="voiceBtn">
             <span class="dot" id="voiceDot"></span>
             <span id="voiceLabel">Join Voice</span>
